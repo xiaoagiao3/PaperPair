@@ -11,10 +11,10 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
           architecture: x64
@@ -32,7 +32,7 @@ jobs:
         with:
           name: PaperPair-Windows-x64
           path: dist/*
-      - name: Publish private release
+      - name: Publish tested release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v1.0.$env:GITHUB_RUN_NUMBER" dist/PaperPair.exe dist/SHA256.txt --title "PaperPair · Windows x64" --notes "离线证件排版工具。仅供私有仓库成员下载。"
+        run: gh release create "v1.0.$env:GITHUB_RUN_NUMBER" dist/PaperPair.exe dist/SHA256.txt --title "PaperPair · Windows x64" --notes "Windows x64 离线版。支持 PDF 分层转 PPT、原版式 Word 及可编辑表格。使用说明和源码见仓库。"
