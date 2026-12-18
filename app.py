@@ -44,8 +44,9 @@ def scan(doc,kind,notify):
             if kind==20:
                 word.add_paragraph(t)
             else:
-                size=min(r.height*.86,r.width/max(.1,pdf.Font('china-s').text_length(t,fontsize=1)))
-                p.insert_text((r.x0,r.y1-r.height*.1),t,fontname='china-s',fontsize=size,render_mode=3)
+                fontname='helv' if t.isascii() else 'china-s'
+                size=min(r.height*.86,r.width/max(.1,pdf.Font(fontname).text_length(t,fontsize=1)))
+                p.insert_text((r.x0,r.y1-r.height*.1),t,fontname=fontname,fontsize=size,render_mode=3)
     need(seen,'未识别到文字，请检查文件方向及清晰度。')
     if kind==21:
         return out.tobytes(garbage=1)
@@ -941,12 +942,13 @@ def test():
         results.append('Edit and redact OK')
         sample=pdf.open()
         page=sample.new_page(width=520,height=220)
-        page.insert_text((30,100),'PaperPair 2026',fontsize=42)
+        page.insert_text((30,85),'PaperPair',fontsize=36)
+        page.insert_text((30,172),'2026',fontname='hebo',fontsize=52)
         plain=pdf.open()
         blank=plain.new_page(width=520,height=220)
         blank.insert_image(blank.rect,stream=page.get_pixmap(matrix=pdf.Matrix(2,2)).tobytes('png'))
         with pdf.open(stream=scan(plain,21,results.append),filetype='pdf') as q:
-            assert '2026' in q[0].get_text()
+            assert '2026' in q[0].get_text(), (q[0].get_text(),recognize(blank))
             assert fingerprints(q)==fingerprints(plain)
             assert q[0].get_pixmap().samples==plain[0].get_pixmap().samples
         assert zipfile.is_zipfile(io.BytesIO(scan(plain,20,results.append)))
