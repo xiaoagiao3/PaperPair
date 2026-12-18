@@ -10,6 +10,8 @@ mm=72/25.4
 modes=['身份证合页','营业执照','合同合并','拆分 / 提取','无损压缩','扫描去白边','批量水印','图像校验','图片转 PDF','导出 PNG','旋转页面','添加页码','PDF 加密','解除密码','文件指纹']
 tips=[
 '一份双页或两份单页。单页双面请分别框选。可交换正反面。','每页自动去白边，按横竖方向居中排到 A4。','按左侧文件顺序合并。可上移、下移调整顺序。','用 1-3,5 选择页面，支持 5-1 倒序。也可以逐页拆分。','无损清理重复资源及冗余结构。若无法缩小则保留原始字节。','按页检测白边，保留缓冲区。可在原稿上拖框修正。','为所有页面叠加斜向文字。先在预览中确认位置及透明度。','按顺序选择原件和成品，比较 PDF 内嵌图像的原始数据。','按左侧顺序将图片排入 A4，每张一页。','按所选分辨率导出每页图片，文件名包含页码。','顺时针旋转选定页。范围留空表示全部。','在底部居中添加当前页和总页数。请检查是否覆盖正文。','使用 AES-256 设置打开密码。请自行妥善保存密码。','仅处理能正常打开的文件。需要输入原密码。','生成 SHA-256 清单，便于核对传输前后的文件。']
+modes+=['PDF 编辑','转 Word','转 Excel','转 PPT','提取文本']
+tips+=['单文件编辑。选择操作后在页面拖框。请另存并复核，涂黑仅处理当前页面。','提取原生文字段落到 DOCX，复杂版式可能改变。','逐表导出 XLSX，适合有文字层与表格线的文件。','每页作为一张高清图片放入幻灯片，文字不可单独编辑。','按页面阅读顺序输出 TXT，需要原生文字层。']
 def need(ok,msg):
     if not ok: raise ValueError(msg)
 def pages(s,n):
@@ -82,11 +84,137 @@ def savefile(path,data):
             f.unlink(missing_ok=True)
             raise
         return f
+
+def pixels(doc):
+    result=Counter()
+    for p in doc:
+        for img in p.get_images():
+            for ref in img[:2]:
+                if ref:
+                    pix=pdf.Pixmap(doc,ref)
+                    result[(pix.width,pix.height,pix.n,hashlib.sha256(pix.samples_mv).digest())]+=1
+    return result
+def office(doc,kind):
+    from io import BytesIO
+    from docx import Document
+    from openpyxl import Workbook
+    from pptx import Presentation
+    from pptx.util import Inches
+    stream=BytesIO()
+    if kind==16:
+        obj=Document()
+        count=0
+        for i,p in enumerate(doc):
+            if i: obj.add_page_break()
+            for b in p.get_text('blocks',sort=True):
+                if b[6]==0:
+                    obj.add_paragraph(re.sub(r'[\x00-\x08\x0b-\x1f]','',b[4]))
+                    count+=1
+        need(count,'没有可提取的文字层，请先 OCR。')
+    elif kind==17:
+        obj=Workbook()
+        obj.remove(obj.active)
+        for i,p in enumerate(doc):
+            tables=p.find_tables()
+            for j,table in enumerate(tables.tables):
+                ws=obj.create_sheet(f'第{i+1}页_表{j+1}')
+                for row in table.extract():
+                    ws.append(row)
+                    for cell in ws[ws.max_row]:
+                        if cell.value is not None: cell.data_type='s'
+                for col in ws.columns:
+                    ws.column_dimensions[col[0].column_letter].width=min(60,max(12,max(len(str(c.value or '')) for c in col)*2+2))
+        need(obj.sheetnames,'未找到可提取的表格。适用于带文字层和清晰表格线的 PDF。')
+    elif kind==18:
+        obj=Presentation()
+        rect=doc[0].rect
+        ratio=min(4,max(.25,rect.width/rect.height))
+        W,H=Inches(10),Inches(10/ratio)
+        obj.slide_width=W
+        obj.slide_height=H
+        for p in doc:
+            s=obj.slides.add_slide(obj.slide_layouts[6])
+            r=p.rect
+            scale=min(W/r.width,H/r.height)
+            w,h=int(r.width*scale),int(r.height*scale)
+            z=2200/max(r.width,r.height)
+            buf=p.get_pixmap(matrix=pdf.Matrix(z,z)).tobytes('png')
+            s.shapes.add_picture(BytesIO(buf),(W-w)//2,(H-h)//2,w,h)
+    else:
+        return '\n\n'.join(p.get_text(sort=True) for p in doc).encode('utf-8-sig')
+    obj.save(stream)
+    return stream.getvalue()
+def editpage(doc,index,tool,box,content,size,color):
+    p=doc[index]
+    if tool=='删除页':
+        need(len(doc)>1,'至少保留一页')
+        doc.delete_page(index)
+    elif tool=='插空白页': doc.new_page(pno=index+1,width=p.rect.width,height=p.rect.height)
+    elif tool=='左移':
+        need(index>0,'已在首页')
+        doc.move_page(index,index-1)
+    elif tool=='右移':
+        need(index+1<len(doc),'已在末页')
+        doc.move_page(index+1,index)
+    elif tool=='旋转': p.set_rotation(90); p.remove_rotation()
+    elif tool=='插入图片': p.insert_image(box,filename=content,keep_proportion=True)
+    elif tool=='高亮': p.draw_rect(box,color=None,fill=(1,.82,0),fill_opacity=.33)
+    elif tool=='矩形': p.draw_rect(box,color=color,width=1.6)
+    elif tool=='涂黑':
+        p.add_redact_annot(box,fill=(0,0,0),cross_out=False)
+        p.apply_redactions(images=2,graphics=2,text=0)
+    elif tool=='删除文字':
+        p.add_redact_annot(box,fill=False,cross_out=False)
+        p.apply_redactions(images=0,graphics=0,text=0)
+    elif tool in ('添加文字','替换文字'):
+        need(content.strip(),'请输入文字')
+        if tool=='替换文字':
+            need(p.get_textbox(box).strip(),'框内未检测到文字层。扫描图片无法直接替换文字。')
+            p.add_redact_annot(box,fill=False,cross_out=False)
+            p.apply_redactions(images=0,graphics=0,text=0)
+        spare=p.insert_textbox(box,content,fontsize=size,fontname='china-s',color=color)
+        need(spare>=0,'文字超出选区，已撤销。请扩大框或减小字号。')
+    else: raise ValueError('请选择编辑工具')
+
 def button(parent,name,fn,accent=False,**pack):
     b=tk.Button(parent,text=name,command=fn,bg='#087c72' if accent else '#e4edf1',fg='white' if accent else '#18364a',activebackground='#b9e3d9',relief='flat',bd=0,padx=10,pady=6,cursor='hand2')
     b.pack(**pack)
     return b
 class App:
+    def edit(self,op=None,box=None):
+        try:
+            need(len(self.files)==1 and self.files[0][1] is not None,'请只添加一份 PDF')
+            path,d=self.files[0]
+            i=self.pos
+            if op=='撤销':
+                need(self.history,'没有可撤销的操作')
+                data,i=self.history.pop()
+                new=pdf.open(stream=data,filetype='pdf')
+            else:
+                op=op or self.val('操作')
+                content=''
+                if op in ('替换文字','添加文字'):
+                    content=simpledialog.askstring(op,'输入新文字，较长内容会自动折行',initialvalue=d[i].get_textbox(box).strip() if op=='替换文字' else '',parent=self.w)
+                    if not content: return
+                if op=='插入图片':
+                    content=fd.askopenfilename(filetypes=[('图片','*.png *.jpg *.jpeg')])
+                    if not content: return
+                data=d.tobytes()
+                new=pdf.open(stream=data,filetype='pdf')
+                color={'黑':(0,0,0),'红':(.78,.12,.1),'蓝':(.05,.28,.69)}[self.val('颜色')]
+                editpage(new,i,op,box,content,int(self.val('字号')),color)
+                self.history.append((data,i))
+                self.history=self.history[-5:]
+                while len(self.history)>1 and sum(len(x[0]) for x in self.history)>240000000: self.history.pop(0)
+                i+=int(op in ('插空白页','右移'))-int(op=='左移')
+            self.files[0]=(path,new)
+            d.close()
+            self.cache.clear()
+            self.boxes.clear()
+            self.refresh()
+            self.pos=min(i,len(new)-1)
+        except Exception as e: mb.showerror('编辑提示',str(e))
+        self.schedule()
     def __init__(self,w):
         self.w=w
         w.title('PaperPair   /   离线文档工作台')
@@ -95,6 +223,8 @@ class App:
         w.option_add('*Font',('Microsoft YaHei UI',10))
         w.configure(bg='white')
         self.files=[]
+        self.history=[]
+        self.protected=set()
         self.boxes={}
         self.cache={}
         self.mode=0
@@ -107,9 +237,12 @@ class App:
         tk.Label(nav,text='PaperPair',font=('Segoe UI',18,'bold'),bg='#152c40',fg='white',pady=10).pack(fill='x')
         self.menu=tk.Listbox(nav,bg='#152c40',fg='#dcf0f6',bd=0,highlightthickness=0,selectbackground='#087c72',selectforeground='white',activestyle='none',width=17,exportselection=False)
         for i,n in enumerate(modes): self.menu.insert('end',f'  {i+1:02}    {n}')
+        scroll=ttk.Scrollbar(nav,orient='vertical',command=self.menu.yview)
+        self.menu.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right',fill='y')
         self.menu.pack(fill='both',expand=True,padx=6)
         self.menu.bind('<<ListboxSelect>>',lambda e:self.change(self.menu.curselection()[0]) if self.menu.curselection() else None)
-        self.menu.bind('<Configure>',lambda e:self.menu.config(font=('Microsoft YaHei UI',-max(13,min(18,e.height//28)))))
+        self.menu.bind('<Configure>',lambda e:self.menu.config(font=('Microsoft YaHei UI',-max(13,min(18,e.height//34)))))
         tk.Label(nav,text='本机处理   ·   无需联网',bg='#152c40',fg='#9cdcd1',pady=12).pack()
         main=tk.Frame(w,bg='white')
         main.pack(fill='both',expand=True,padx=18,pady=12)
@@ -164,6 +297,15 @@ class App:
             else: obj=ttk.Entry(self.controls,textvariable=v,width=width,show='*' if secret else '')
             obj.pack(side='left',padx=(0,10),pady=4)
             v.trace_add('write',self.schedule)
+        if k==15:
+            field('操作','添加文字',['添加文字','替换文字','删除文字','插入图片','矩形','高亮','涂黑'],10)
+            field('字号','12',['6','8','9','10','11','12','14','16','18','22','26','32','40'],4)
+            field('颜色','黑',['黑','红','蓝'],4)
+            button(self.controls,'撤销',lambda:self.edit('撤销'),side='left')
+            line=tk.Frame(self.controls,bg='white')
+            line.pack(side='left',padx=3)
+            for n in ['左移','右移','旋转','插空白页','删除页']:
+                button(line,n,lambda op=n:self.edit(op),side='left',padx=1)
         if k in (0,1,8):
             field('比例','150%' if k==0 else '适配',['适配','75%','100%','125%','150%','175%','200%'],8)
             if k==0: button(self.controls,'交换正反面',self.swap,side='left')
@@ -192,6 +334,7 @@ class App:
         if not d.is_pdf:
             d=pdf.open(stream=d.convert_to_pdf(),filetype='pdf')
         if d.needs_pass:
+            self.protected.add(path)
             password=simpledialog.askstring('打开文件',path.name+' 的打开密码',show='*',parent=self.w)
             need(password and d.authenticate(password),'密码不正确或已取消')
         need(len(d)>0,'文件没有可用页面')
@@ -199,6 +342,7 @@ class App:
             if p.rotation: p.remove_rotation()
         self.files.append((path,d))
     def add(self):
+        self.history.clear()
         paths=fd.askopenfilenames(filetypes=[('所有文件','*.*')] if self.mode==14 else [('PDF 和图片','*.pdf *.png *.jpg *.jpeg *.bmp *.tif *.tiff'),('PDF','*.pdf')])
         for path in paths:
             try: self.load(path)
@@ -220,6 +364,7 @@ class App:
                 self.l.see(i+n)
                 self.pick(None)
     def remove(self):
+        self.history.clear()
         if self.l.curselection():
             _,d=self.files.pop(self.l.curselection()[0])
             if d: d.close()
@@ -230,6 +375,8 @@ class App:
         for _,d in self.files:
             if d: d.close()
         self.files.clear()
+        self.history.clear()
+        self.protected.clear()
         self.cache.clear()
         self.boxes.clear()
         self.refresh()
@@ -318,7 +465,12 @@ class App:
         try:
             item=seq[self.pos]
             d,i,_=item
-            if k in (2,4,7,9,12,13):
+            if k==15:
+                a,b,z=self.render(d[i],0,w,h,'编辑预览   ·   第 %d 页   /   拖动鼠标框选'%(i+1))
+                self.origin=(a,b,z,d[i].rect)
+                self.note.config(text='请另存副本。编辑会影响数字签名。涂黑不清除附件、元数据及其他位置的副本。')
+                return
+            if k in (2,4,7,9,12,13,16,17,18,19):
                 self.render(d[i],0,w,h,'原稿  /  第 %d 页'%(i+1))
                 return
             a,b,z=self.render(d[i],0,w/2,h,'原稿   ·   拖动重框' if editable else '原稿')
@@ -351,7 +503,9 @@ class App:
             sel=pdf.Rect((x-a)/z,(y-b)/z,(e.x-a)/z,(e.y-b)/z).normalize()&r
             self.start=None
             self.cv.delete('box')
-            if min(sel.width,sel.height)>10: self.setbox(sel)
+            if min(sel.width,sel.height)>2:
+                if self.mode==15: self.edit(box=sel)
+                else: self.setbox(sel)
     def export(self):
         try:
             need(self.files,'请先添加文件')
@@ -367,7 +521,10 @@ class App:
             need(all(d for _,d in self.files),'请清空指纹清单并重新添加文档')
             if k==7:
                 need(len(self.files)==2,'请依次添加原件和成品两份文件')
-                mb.showinfo('内嵌图像校验',compare(*(fingerprints(d) for _,d in self.files))+'\n不校验可见范围、文字、遮挡或外观。')
+                a,b=[d for _,d in self.files]
+                result=compare(fingerprints(a),fingerprints(b))
+                if fingerprints(a)!=fingerprints(b): result+='\n'+('解码像素一致' if pixels(a)==pixels(b) else '像素或图像数量有差异')
+                mb.showinfo('内嵌图像校验',result+'\n不校验可见范围、文字、遮挡或外观。')
                 return
             if k==12: need(self.val('新密码')==self.val('确认密码') and 0<len(self.val('新密码').encode())<=40,'两次密码应相同，长度为 1 至 40 字节')
             seq=self.sequence()
@@ -375,6 +532,9 @@ class App:
                 need(len(seq)==2,'只可合并两个页面或选区')
                 if seq[0][2] or seq[1][2]:
                     need(self.rect(seq[0])!=self.rect(seq[1]),'单页双面请在上、下两个选区分别框选正反面。')
+            if k==15: need(len(self.files)==1,'编辑模式只处理一份文档')
+            if k!=12 and any(f in self.protected for f,d in self.files):
+                if not mb.askyesno('密码保护','输出文件将不再有打开密码，仍然导出吗？'): return
             folder=fd.askdirectory(title='选择输出目录 · 重名自动编号')
             if not folder: return
             self.w.config(cursor='watch')
@@ -398,6 +558,11 @@ class App:
         for stem,seq in jobs:
             d,i,_=seq[0]
             name=stem+'_'+modes[k].replace(' / ','')
+            if k>=16:
+                data=office(d,k)
+                need(k!=19 or data.decode('utf-8-sig').strip(),'文件没有文字层')
+                logs.append(savefile(folder/(name+['.docx','.xlsx','.pptx','.txt'][k-16]),data).name)
+                continue
             if k==9:
                 dpi=int(self.val('分辨率'))
                 r=d[i].rect
@@ -408,8 +573,10 @@ class App:
             for doc,index,_ in seq: before.update(fingerprints(doc,[index]))
             pw=''
             note=''
-            if k in (4,12,13):
-                if k==4:
+            if k in (4,12,13,15):
+                if k==15:
+                    data=d.tobytes(garbage=4,deflate=True)
+                elif k==4:
                     data=d.tobytes(garbage=4,deflate=True,use_objstms=1)
                     raw=self.files[[doc for _,doc in self.files].index(d)][0]
                     if raw.suffix.lower()=='.pdf' and not d.metadata.get('encryption') and len(data)>=raw.stat().st_size:
@@ -427,7 +594,11 @@ class App:
             with pdf.open(stream=data,filetype='pdf') as check:
                 if pw: need(check.needs_pass and check.authenticate(pw),'密码验证失败')
                 need(len(check)==(1 if k==0 else len(seq)),'页数验证失败')
-                status=compare(before,fingerprints(check))
+                after=fingerprints(check)
+                status=compare(before,after)
+                if k==4 and before!=after:
+                    need(pixels(d)==pixels(check),'压缩后像素校验未通过，已取消该文件输出')
+                    status='编码变化，解码像素一致'
             filename=savefile(folder/(name+'.pdf'),data)
             logs.append(filename.name+'  '+note+'  '+status)
         return logs
@@ -455,6 +626,7 @@ def test():
                 for v in app.opts.values(): v.set('test-only')
             root.update_idletasks()
             app.draw()
+            assert app.photos,app.note.cget('text')
             lines=app.write(base)
             results+=lines
             if k==0:
@@ -468,6 +640,29 @@ def test():
                 with pdf.open(str(base/'测试_扫描去白边.pdf')) as q: assert q[0].rect.width<350
             if k==6:
                 with pdf.open(str(base/'测试_批量水印.pdf')) as q: assert q[0].get_pixmap().samples!=src[0].get_pixmap().samples
+        import zipfile,io
+        table=pdf.open()
+        p=table.new_page()
+        for c in (50,150,250):
+            p.draw_line((50,c),(250,c))
+            p.draw_line((c,50),(c,250))
+        for x in (60,160):
+            for y in (80,180): p.insert_text((x,y),'ABC')
+        for kind in (16,17,18,19):
+            output=office(table,kind)
+            assert zipfile.is_zipfile(io.BytesIO(output)) if kind!=19 else b'ABC' in output
+        results.append('DOCX, XLSX, PPTX, TXT OK')
+        editpage(table,0,'替换文字',pdf.Rect(55,55,135,110),'测试',12,(0,0,0))
+        assert '测试' in table[0].get_text()
+        editpage(table,0,'涂黑',pdf.Rect(50,50,140,120),'',12,(0,0,0))
+        assert '测试' not in table[0].get_text()
+        results.append('Edit and redact OK')
+        app.change(15)
+        app.edit('插空白页')
+        assert len(app.files[0][1])==3
+        app.edit('撤销')
+        assert len(app.files[0][1])==2
+        results+=app.write(base)
         app.clear()
         app.change(8)
         app.load(next(base.glob('*.png')))
@@ -481,7 +676,10 @@ if __name__=='__main__':
         root=tk.Tk()
         app=App(root)
         if '--self-test' in sys.argv:
-            root.withdraw()
+            def fail(*args): raise RuntimeError(str(args))
+            mb.showerror=fail
+            root.geometry('1040x700')
+            root.update()
             test()
             root.destroy()
         else: root.mainloop()
