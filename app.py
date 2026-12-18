@@ -12,6 +12,63 @@ tips=[
 '一份双页或两份单页。单页双面请分别框选。可交换正反面。','每页自动去白边，按横竖方向居中排到 A4。','按左侧文件顺序合并。可上移、下移调整顺序。','用 1-3,5 选择页面，支持 5-1 倒序。也可以逐页拆分。','无损清理重复资源及冗余结构。若无法缩小则保留原始字节。','按页检测白边，保留缓冲区。可在原稿上拖框修正。','为所有页面叠加斜向文字。先在预览中确认位置及透明度。','按顺序选择原件和成品，比较 PDF 内嵌图像的原始数据。','按左侧顺序将图片排入 A4，每张一页。','按所选分辨率导出每页图片，文件名包含页码。','顺时针旋转选定页。范围留空表示全部。','在底部居中添加当前页和总页数。请检查是否覆盖正文。','使用 AES-256 设置打开密码。请自行妥善保存密码。','仅处理能正常打开的文件。需要输入原密码。','生成 SHA-256 清单，便于核对传输前后的文件。']
 modes+=['PDF 编辑','转 Word','转 Excel','转 PPT','提取文本']
 tips+=['单文件编辑。选择操作后在页面拖框。请另存并复核，涂黑仅处理当前页面。','提取原生文字段落到 DOCX，复杂版式可能改变。','逐表导出 XLSX，适合有文字层与表格线的文件。','每页作为一张高清图片放入幻灯片，文字不可单独编辑。','按页面阅读顺序输出 TXT，需要原生文字层。']
+modes+=['扫描转 Word','双层 PDF','合同比对','多页合一','提取原图']
+tips+=['离线中英文 OCR，输出可编辑段落。重要数字请核对。','给无文字层的扫描页添加隐形文字层，便于搜索和复制。','依次添加两份合同，导出本地 HTML 文字差异报告，不比较图片。','每张 A4 放置 2 页或 4 页，适合节约打印用纸。','按原始格式导出内嵌图片。扫描件可能由多个图块构成。']
+if sys.stdout is None: sys.stdout=open(os.devnull,'w')
+if sys.stderr is None: sys.stderr=open(os.devnull,'w')
+ocr_engine=None
+def recognize(p):
+    global ocr_engine
+    if ocr_engine is None:
+        from rapidocr_onnxruntime import RapidOCR
+        ocr_engine=RapidOCR()
+    z=min(3.5,2600/max(p.rect.width,p.rect.height))
+    buf=p.get_pixmap(matrix=pdf.Matrix(z,z),alpha=False).tobytes('png')
+    lines,_=ocr_engine(buf)
+    return [(pdf.Rect(min(x for x,y in box)/z,min(y for x,y in box)/z,max(x for x,y in box)/z,max(y for x,y in box)/z),txt) for box,txt,score in (lines or [])]
+def scan(doc,kind,notify):
+    from docx import Document
+    from io import BytesIO
+    out=pdf.open(stream=doc.tobytes(),filetype='pdf')
+    word=Document()
+    seen=0
+    for i,p in enumerate(out):
+        notify(f'正在识别第 {i+1} / {len(out)} 页')
+        if i: word.add_page_break()
+        if p.get_text().strip() and kind==21:
+            seen+=1
+            continue
+        lines=recognize(p)
+        for r,t in lines:
+            seen+=1
+            if kind==20:
+                word.add_paragraph(t)
+            else:
+                size=min(r.height*.86,r.width/max(.1,pdf.Font('china-s').text_length(t,fontsize=1)))
+                p.insert_text((r.x0,r.y1-r.height*.1),t,fontname='china-s',fontsize=size,render_mode=3)
+    need(seen,'未识别到文字，请检查文件方向及清晰度。')
+    if kind==21:
+        return out.tobytes(garbage=1)
+    buf=BytesIO()
+    word.save(buf)
+    return buf.getvalue()
+def difference(a,b):
+    from difflib import HtmlDiff
+    def read(doc):
+        text='\n'.join(p.get_text(sort=True) for p in doc)
+        need(text.strip(),'合同没有文字层，请先使用双层 PDF 功能。')
+        return text.splitlines()
+    return HtmlDiff(wrapcolumn=46).make_file(read(a),read(b),'原合同','新合同',context=False).encode('utf8')
+def nup(d,n):
+    out=pdf.open()
+    W,H=(297*mm,210*mm) if n==2 else (210*mm,297*mm)
+    sw,sh=W/2,H/(n//2)
+    for i in range(len(d)):
+        if i%n==0: p=out.new_page(width=W,height=H)
+        x,y=(i%2)*sw,((i%n)//2)*sh
+        p.show_pdf_page(pdf.Rect(x+12,y+12,x+sw-12,y+sh-12),d,i)
+    return out.tobytes(garbage=1)
+
 def need(ok,msg):
     if not ok: raise ValueError(msg)
 def pages(s,n):
@@ -240,7 +297,7 @@ class App:
         scroll=ttk.Scrollbar(nav,orient='vertical',command=self.menu.yview)
         self.menu.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right',fill='y')
-        self.menu.pack(fill='both',expand=True,padx=6)
+        self.menu.pack(fill='both',expand=True,padx=4)
         self.menu.bind('<<ListboxSelect>>',lambda e:self.change(self.menu.curselection()[0]) if self.menu.curselection() else None)
         self.menu.bind('<Configure>',lambda e:self.menu.config(font=('Microsoft YaHei UI',-max(13,min(18,e.height//34)))))
         tk.Label(nav,text='本机处理   ·   无需联网',bg='#152c40',fg='#9cdcd1',pady=12).pack()
@@ -284,6 +341,7 @@ class App:
         self.start=None
         self.menu.selection_clear(0,'end')
         self.menu.selection_set(k)
+        self.menu.see(k)
         self.title.config(text=modes[k])
         self.tip.config(text=tips[k])
         self.go.config(text={7:'开始校验',14:'导出清单'}.get(k,'导出文件'))
@@ -303,13 +361,14 @@ class App:
             field('颜色','黑',['黑','红','蓝'],4)
             button(self.controls,'撤销',lambda:self.edit('撤销'),side='left')
             line=tk.Frame(self.controls,bg='white')
-            line.pack(side='left',padx=3)
+            line.pack(side='left',padx=2)
             for n in ['左移','右移','旋转','插空白页','删除页']:
-                button(line,n,lambda op=n:self.edit(op),side='left',padx=1)
+                button(line,n,lambda op=n:self.edit(op),side='left',padx=1).config(padx=4)
         if k in (0,1,8):
             field('比例','150%' if k==0 else '适配',['适配','75%','100%','125%','150%','175%','200%'],8)
             if k==0: button(self.controls,'交换正反面',self.swap,side='left')
         if k in (3,10): field('页码范围','',width=20)
+        if k==23: field('每张页数','2',['2','4'],5)
         if k==3: field('方式','提取为一份',['提取为一份','逐页拆分'])
         if k==6:
             field('文字','仅供本次业务办理使用',width=26)
@@ -470,7 +529,7 @@ class App:
                 self.origin=(a,b,z,d[i].rect)
                 self.note.config(text='请另存副本。编辑会影响数字签名。涂黑不清除附件、元数据及其他位置的副本。')
                 return
-            if k in (2,4,7,9,12,13,16,17,18,19):
+            if k>=16 or k in (2,4,7,9,12,13):
                 self.render(d[i],0,w,h,'原稿  /  第 %d 页'%(i+1))
                 return
             a,b,z=self.render(d[i],0,w/2,h,'原稿   ·   拖动重框' if editable else '原稿')
@@ -555,9 +614,36 @@ class App:
                 if k==9 or (k==3 and self.val('方式')=='逐页拆分'):
                     jobs.extend((f.stem+f'_{i+1:03}',[(d,i,0)]) for i in ids)
                 else: jobs.append((f.stem,[(d,i,0) for i in ids]))
+        if k==22:
+            need(len(self.files)==2,'请添加两份合同')
+            return [savefile(folder/'合同比对.html',difference(*(d for _,d in self.files))).name]
         for stem,seq in jobs:
             d,i,_=seq[0]
             name=stem+'_'+modes[k].replace(' / ','')
+            if k==24:
+                refs=set()
+                for p in d:
+                    for im in p.get_images():
+                        ref=im[0]
+                        if not ref or ref in refs: continue
+                        refs.add(ref)
+                        img=d.extract_image(ref)
+                        logs.append(savefile(folder/(name+f'_{ref}.'+img['ext']),img['image']).name)
+                need(refs,'未找到独立图片对象')
+                continue
+            if k==23:
+                logs.append(savefile(folder/(name+'.pdf'),nup(d,int(self.val('每张页数')))).name)
+                continue
+            if k in (20,21):
+                def progress(msg):
+                    self.note.config(text=msg+'  ·  完全离线，首次加载模型可能需要一点时间')
+                    self.w.update_idletasks()
+                data=scan(d,k,progress)
+                if k==21:
+                    with pdf.open(stream=data,filetype='pdf') as q: need(fingerprints(d)==fingerprints(q),'图像流校验失败')
+                logs.append(savefile(folder/(name+('.pdf' if k==21 else '.docx')),data).name)
+                self.note.config(text='识别完成，请人工核对关键字段。')
+                continue
             if k>=16:
                 data=office(d,k)
                 need(k!=19 or data.decode('utf-8-sig').strip(),'文件没有文字层')
@@ -575,7 +661,7 @@ class App:
             note=''
             if k in (4,12,13,15):
                 if k==15:
-                    data=d.tobytes(garbage=4,deflate=True)
+                    data=d.tobytes(garbage=2)
                 elif k==4:
                     data=d.tobytes(garbage=4,deflate=True,use_objstms=1)
                     raw=self.files[[doc for _,doc in self.files].index(d)][0]
@@ -657,6 +743,20 @@ def test():
         editpage(table,0,'涂黑',pdf.Rect(50,50,140,120),'',12,(0,0,0))
         assert '测试' not in table[0].get_text()
         results.append('Edit and redact OK')
+        sample=pdf.open()
+        page=sample.new_page(width=520,height=220)
+        page.insert_text((30,100),'PaperPair 2026',fontsize=42)
+        plain=pdf.open()
+        blank=plain.new_page(width=520,height=220)
+        blank.insert_image(blank.rect,stream=page.get_pixmap(matrix=pdf.Matrix(2,2)).tobytes('png'))
+        with pdf.open(stream=scan(plain,21,print),filetype='pdf') as q:
+            assert '2026' in q[0].get_text()
+            assert fingerprints(q)==fingerprints(plain)
+            assert q[0].get_pixmap().samples==plain[0].get_pixmap().samples
+        assert zipfile.is_zipfile(io.BytesIO(scan(plain,20,print)))
+        assert b'2026' in difference(sample,table)
+        assert len(pdf.open(stream=nup(src,2),filetype='pdf'))==1
+        results.append('OCR, invisible layer, image and rendered pixel verification, comparison, N-up OK')
         app.change(15)
         app.edit('插空白页')
         assert len(app.files[0][1])==3
@@ -675,6 +775,7 @@ if __name__=='__main__':
     try:
         root=tk.Tk()
         app=App(root)
+        root.bind('<Control-z>',lambda e:app.edit('撤销') if app.mode==15 else None)
         if '--self-test' in sys.argv:
             def fail(*args): raise RuntimeError(str(args))
             mb.showerror=fail
