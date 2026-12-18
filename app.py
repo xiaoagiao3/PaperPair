@@ -69,6 +69,178 @@ def nup(d,n):
         p.show_pdf_page(pdf.Rect(x+12,y+12,x+sw-12,y+sh-12),d,i)
     return out.tobytes(garbage=1)
 
+
+modes+=['可编辑 PPT','扫描转 Excel','拼接长图','精简扫描件','关键词定位','去除元数据','批量转 JPG','表格汇总','Word 汇编','版面对比','文档转 PDF']
+tips+=['按文字行重建可编辑文本框。背景、插图和原字体不会保留。','中英文识别结果按行分组，按横向位置排序。请复核合并单元格。','多页纵向拼接为 PNG，适合聊天预览。过长请先拆分。','有损压缩为图片 PDF，将丢失文字层与交互功能。证件请用无损压缩。','导出检索命中所在的页码和文字行。扫描件请先转双层 PDF。','清除 PDF 标准信息字典和文档级 XML，不能用于完整脱敏。','逐页导出 JPEG 图片。','合并多个 XLSX 的可见表格为新工作簿，保留缓存值，不带公式和格式。','合并 DOCX 正文段落和表格，分页分隔，不保留图片和原样式。','依次添加两份 PDF，导出左右对照，右侧红色标记变化区域。','DOCX、XLSX、PPTX 内容提取并重排为 A4 文字稿，无法保留原版式。']
+def transform(d,k,arg=''):
+    from io import BytesIO
+    from PIL import Image
+    out=BytesIO()
+    if k==25:
+        from pptx import Presentation
+        from pptx.util import Inches,Pt
+        obj=Presentation()
+        W=Inches(10)
+        H=Inches(min(40,max(2.5,10*d[0].rect.height/d[0].rect.width)))
+        obj.slide_width=W
+        obj.slide_height=H
+        count=0
+        for p in d:
+            slide=obj.slides.add_slide(obj.slide_layouts[6])
+            scale=min(W/p.rect.width,H/p.rect.height)
+            for b in p.get_text('dict',flags=0)['blocks']:
+                for line in b.get('lines',[]):
+                    x,y,x1,y1=line['bbox']
+                    box=slide.shapes.add_textbox(int(x*scale),int(y*scale),int((x1-x)*scale+45000),int((y1-y)*scale+45000))
+                    tf=box.text_frame
+                    tf.margin_top=tf.margin_left=tf.margin_bottom=tf.margin_right=0
+                    tf.word_wrap=False
+                    for s in line['spans']:
+                        run=tf.paragraphs[0].add_run()
+                        run.text=s['text']
+                        run.font.size=Pt(min(300,max(1,s['size']*scale/12700*.93)))
+                        run.font.name='Microsoft YaHei'
+                        count+=1
+        need(count,'请先对扫描页执行双层 PDF 识别')
+        obj.save(out)
+        return '.pptx',out.getvalue()
+    if k==26:
+        from openpyxl import Workbook
+        obj=Workbook()
+        obj.remove(obj.active)
+        total=0
+        for i,p in enumerate(d):
+            ws=obj.create_sheet(f'第{i+1}页')
+            groups=[]
+            for r,t in sorted(recognize(p),key=lambda a:a[0].y0+a[0].y1):
+                y=(r.y0+r.y1)/2
+                if not groups or abs(y-groups[-1][0])>r.height*.6: groups.append((y,[]))
+                groups[-1][1].append((r.x0,t))
+                total+=1
+            for n,(_,row) in enumerate(groups,1):
+                for j,(_,v) in enumerate(sorted(row),1):
+                    c=ws.cell(n,j,v)
+                    c.data_type='s'
+                    ws.column_dimensions[c.column_letter].width=max(ws.column_dimensions[c.column_letter].width,min(70,len(v)*2+3))
+        need(total,'未识别到文字')
+        obj.save(out)
+        return '.xlsx',out.getvalue()
+    if k==27:
+        z=min(2,1400/max(p.rect.width for p in d),48000/sum(p.rect.height for p in d))
+        need(z>.25,'页数太多，请分批拼接')
+        img=Image.new('RGB',(max(math.ceil(p.rect.width*z) for p in d),sum(math.ceil(p.rect.height*z) for p in d)),'white')
+        y=0
+        for p in d:
+            pix=p.get_pixmap(matrix=pdf.Matrix(z,z))
+            img.paste(Image.frombytes('RGB',(pix.width,pix.height),pix.samples),((img.width-pix.width)//2,y))
+            y+=pix.height
+        img.save(out,'PNG')
+        return '.png',out.getvalue()
+    if k==28:
+        q=pdf.open()
+        for p in d:
+            z=min(int(arg)/72,4200/max(p.rect.width,p.rect.height))
+            data=p.get_pixmap(matrix=pdf.Matrix(z,z)).tobytes('jpeg',jpg_quality=78)
+            target=q.new_page(width=p.rect.width,height=p.rect.height)
+            target.insert_image(target.rect,stream=data)
+        return '.pdf',q.tobytes()
+    if k==29:
+        need(arg.strip(),'请输入关键词')
+        rows=[f'第 {i+1} 页    {s}' for i,p in enumerate(d) for s in p.get_text(sort=True).splitlines() if arg.casefold() in s.casefold()]
+        return '.txt',('\n'.join(rows) or '没有匹配的文字行').encode('utf-8-sig')
+    if k==30:
+        q=pdf.open(stream=d.tobytes(),filetype='pdf')
+        q.set_metadata({})
+        q.del_xml_metadata()
+        return '.pdf',q.tobytes(garbage=4)
+def combine(paths,k):
+    from docx import Document
+    from openpyxl import Workbook,load_workbook
+    from pptx import Presentation
+    from io import BytesIO
+    out=BytesIO()
+    if k==32:
+        book=Workbook()
+        book.remove(book.active)
+        for f in paths:
+            src=load_workbook(f,read_only=True,data_only=True)
+            for ws in src:
+                if ws.sheet_state!='visible': continue
+                target=book.create_sheet(re.sub(r'[:\\/?*\[\]]','_',f'{len(book.sheetnames)+1}_{f.stem}_{ws.title}')[:31])
+                for i,row in enumerate(ws.values,1):
+                    for j,v in enumerate(row,1):
+                        if v is None: continue
+                        c=target.cell(i,j,v)
+                        if isinstance(v,str): c.data_type='s'
+            src.close()
+        need(book.sheetnames,'没有可见工作表')
+        book.save(out)
+        return '.xlsx',out.getvalue()
+    doc=Document()
+    q=pdf.open()
+    for no,f in enumerate(paths):
+        if no: doc.add_page_break()
+        lines=[]
+        if f.suffix.lower()=='.docx':
+            from docx.text.paragraph import Paragraph
+            for b in Document(f).iter_inner_content():
+                if isinstance(b,Paragraph):
+                    doc.add_paragraph(b.text)
+                    lines.append(b.text)
+                else:
+                    table=doc.add_table(rows=0,cols=len(b.columns))
+                    table.style='Table Grid'
+                    for row in b.rows:
+                        lines.append('  |  '.join(c.text for c in row.cells))
+                        for dst,src in zip(table.add_row().cells,row.cells): dst.text=src.text
+        elif f.suffix.lower()=='.xlsx':
+            src=load_workbook(f,read_only=True,data_only=True)
+            for ws in src:
+                if ws.sheet_state=='visible':
+                    lines.append(ws.title)
+                    lines.extend(' | '.join(str(v) if v is not None else '' for v in row) for row in ws.values)
+            src.close()
+        else:
+            for i,slide in enumerate(Presentation(f).slides):
+                lines.append('第 %d 张幻灯片'%(i+1))
+                lines.extend(s.text for s in slide.shapes if s.has_text_frame)
+        if k==35:
+            need(any(t.strip() for t in lines),'无可导出文字')
+            import textwrap
+            p=q.new_page()
+            y=50
+            for line in lines:
+                for t in textwrap.wrap(line,44) or ['']:
+                    if y>800: p=q.new_page(); y=50
+                    p.insert_text((45,y),t,fontname='china-s',fontsize=11)
+                    y+=18
+    if k==35: return '.pdf',q.tobytes()
+    doc.save(out)
+    return '.docx',out.getvalue()
+def visual(a,b):
+    from PIL import Image,ImageChops
+    from io import BytesIO
+    q=pdf.open()
+    for i in range(max(len(a),len(b))):
+        p=q.new_page(width=1200,height=880)
+        imgs=[]
+        for j,d in enumerate((a,b)):
+            img=Image.new('RGB',(1100,1580),'white')
+            if i<len(d):
+                r=d[i].rect
+                z=min(1100/r.width,1580/r.height)
+                px=d[i].get_pixmap(matrix=pdf.Matrix(z,z))
+                img.paste(Image.frombytes('RGB',(px.width,px.height),px.samples))
+            p.insert_text((25+j*600,34),('原稿' if not j else '对照稿')+f'   /   {i+1}'+('   缺页' if i>=len(d) else ''),fontname='china-s',fontsize=14)
+            imgs.append(img)
+        mask=ImageChops.difference(*imgs).convert('L').point(lambda v: 150 if v>26 else 0)
+        imgs[1].paste((250,30,30),(0,0,1100,1580),mask)
+        for j,img in enumerate(imgs):
+            buf=BytesIO()
+            img.save(buf,'PNG')
+            p.insert_image(pdf.Rect(25+j*600,55,575+j*600,845),stream=buf.getvalue())
+    return q.tobytes()
+
 def need(ok,msg):
     if not ok: raise ValueError(msg)
 def pages(s,n):
@@ -373,7 +545,9 @@ class App:
         if k==6:
             field('文字','仅供本次业务办理使用',width=26)
             field('不透明度','20%',['10%','15%','20%','25%','35%','50%'],6)
-        if k==9: field('分辨率','300',['150','200','300','400','600'],7)
+        if k==29: field('关键词','',width=28)
+        if k==28: field('分辨率','150',['100','150','200'],7)
+        if k in (9,31): field('分辨率','300',['150','200','300','400','600'],7)
         if k==10: field('顺时针','90',['90','180','270'],6)
         if k==12:
             field('新密码','',secret=True)
@@ -386,7 +560,7 @@ class App:
         self.schedule()
     def load(self,path):
         path=Path(path)
-        if self.mode==14:
+        if self.mode in (14,32,33,35):
             self.files.append((path,None))
             return
         d=pdf.open(stream=path.read_bytes(),filetype=path.suffix.lstrip('.').lower())
@@ -402,7 +576,8 @@ class App:
         self.files.append((path,d))
     def add(self):
         self.history.clear()
-        paths=fd.askopenfilenames(filetypes=[('所有文件','*.*')] if self.mode==14 else [('PDF 和图片','*.pdf *.png *.jpg *.jpeg *.bmp *.tif *.tiff'),('PDF','*.pdf')])
+        types={14:'*.*',32:'*.xlsx',33:'*.docx',35:'*.docx *.xlsx *.pptx'}
+        paths=fd.askopenfilenames(filetypes=[('源文件',types[self.mode])] if self.mode in types else [('PDF 和图片','*.pdf *.png *.jpg *.jpeg *.bmp *.tif *.tiff'),('PDF','*.pdf')])
         for path in paths:
             try: self.load(path)
             except Exception as e: mb.showerror('无法打开',str(e))
@@ -519,7 +694,7 @@ class App:
         self.counter.config(text=f'{self.pos+1} / {len(seq)}' if seq else '—')
         self.note.config(text='导出另存新文件，不覆盖原件。')
         if not seq or k==14 or any(d is None for _,d in self.files):
-            self.cv.create_text(w/2,h/2,text=('点击「导出清单」生成文件指纹' if k==14 else '点击「添加文件」开始   ·   Ctrl + O' if not self.files else '请先清空指纹清单，再添加文档'),fill='#436476',font=('Microsoft YaHei UI',13))
+            self.cv.create_text(w/2,h/2,text=('点击「导出清单」生成文件指纹' if k==14 else '按清单顺序处理，点击「导出文件」继续' if k in (32,33,35) and self.files else '点击「添加文件」开始   ·   Ctrl + O' if not self.files else '请先清空指纹清单，再添加文档'),fill='#436476',font=('Microsoft YaHei UI',13))
             return
         try:
             item=seq[self.pos]
@@ -569,6 +744,14 @@ class App:
         try:
             need(self.files,'请先添加文件')
             k=self.mode
+            if k in (32,33,35):
+                allowed={32:['.xlsx'],33:['.docx'],35:['.xlsx','.docx','.pptx']}[k]
+                need(all(f.suffix.lower() in allowed for f,d in self.files),'请清空列表后添加对应格式的文件')
+                folder=fd.askdirectory(title='选择输出目录')
+                if folder:
+                    ext,data=combine([f for f,d in self.files],k)
+                    mb.showinfo('已导出',str(savefile(Path(folder)/(modes[k]+ext),data)))
+                return
             if k==14:
                 path=fd.asksaveasfilename(initialfile='SHA256.txt',defaultextension='.txt')
                 if path:
@@ -591,6 +774,7 @@ class App:
                 need(len(seq)==2,'只可合并两个页面或选区')
                 if seq[0][2] or seq[1][2]:
                     need(self.rect(seq[0])!=self.rect(seq[1]),'单页双面请在上、下两个选区分别框选正反面。')
+            if k==28 and not mb.askyesno('有损处理','此功能会将内容重新渲染为 JPEG，文字不再可选，文件也可能变大。确定继续吗？'): return
             if k==15: need(len(self.files)==1,'编辑模式只处理一份文档')
             if k!=12 and any(f in self.protected for f,d in self.files):
                 if not mb.askyesno('密码保护','输出文件将不再有打开密码，仍然导出吗？'): return
@@ -611,15 +795,27 @@ class App:
         else:
             for f,d in self.files:
                 ids=pages(self.val('页码范围'),len(d)) if k==3 else range(len(d))
-                if k==9 or (k==3 and self.val('方式')=='逐页拆分'):
+                if k in (9,31) or (k==3 and self.val('方式')=='逐页拆分'):
                     jobs.extend((f.stem+f'_{i+1:03}',[(d,i,0)]) for i in ids)
                 else: jobs.append((f.stem,[(d,i,0) for i in ids]))
+        if k==34:
+            need(len(self.files)==2,'请按顺序添加原稿和对照稿')
+            return [savefile(folder/'版面对比.pdf',visual(*(d for _,d in self.files))).name]
         if k==22:
             need(len(self.files)==2,'请添加两份合同')
             return [savefile(folder/'合同比对.html',difference(*(d for _,d in self.files))).name]
         for stem,seq in jobs:
             d,i,_=seq[0]
             name=stem+'_'+modes[k].replace(' / ','')
+            if 25<=k<=30:
+                ext,data=transform(d,k,self.val('分辨率') if k==28 else self.val('关键词') if k==29 else '')
+                logs.append(savefile(folder/(name+ext),data).name)
+                continue
+            if k==31:
+                dpi=int(self.val('分辨率'))
+                need(d[i].rect.get_area()*(dpi/72)**2<100000000,'请降低分辨率')
+                logs.append(savefile(folder/(name+'.jpg'),d[i].get_pixmap(dpi=dpi).tobytes('jpeg',jpg_quality=94)).name)
+                continue
             if k==24:
                 refs=set()
                 for p in d:
@@ -757,6 +953,18 @@ def test():
         assert b'2026' in difference(sample,table)
         assert len(pdf.open(stream=nup(src,2),filetype='pdf'))==1
         results.append('OCR, invisible layer, image and rendered pixel verification, comparison, N-up OK')
+        assert zipfile.is_zipfile(io.BytesIO(transform(plain,26)[1]))
+        assert zipfile.is_zipfile(io.BytesIO(transform(sample,25)[1]))
+        assert transform(src,27)[1].startswith(bytes([137,80,78,71]))
+        assert b'2026' in transform(sample,29,'2026')[1]
+        for data in (visual(sample,src),transform(src,28,'150')[1],transform(src,30)[1]):
+            with pdf.open(stream=data,filetype='pdf') as check: assert len(check)==2
+        for ext,kind,k in [('docx',16,33),('xlsx',17,32),('pptx',18,35)]:
+            f=base/('source.'+ext)
+            f.write_bytes(office(table,kind))
+            if k!=35: assert zipfile.is_zipfile(io.BytesIO(combine([f,f],k)[1]))
+            assert combine([f],35)[1].startswith(b'%PDF')
+        results.append('Office merge, editable slides, OCR rows, compare, PNG, compact and metadata OK')
         app.change(15)
         app.edit('插空白页')
         assert len(app.files[0][1])==3
