@@ -18,12 +18,12 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
-      - run: python -m pip install PyMuPDF==1.26.7 pyinstaller==6.17.0 python-docx==1.2.0 openpyxl==3.1.5 python-pptx==1.0.2
-      - run: python -m PyInstaller --onefile --windowed --name PaperPair --collect-all pymupdf app.py
+      - run: python -m pip install PyMuPDF==1.26.7 pyinstaller==6.17.0 python-docx==1.2.0 openpyxl==3.1.5 python-pptx==1.0.2 rapidocr-onnxruntime==1.4.4 onnxruntime==1.22.1 numpy==1.26.4 opencv-python==4.11.0.86
+      - run: python -m PyInstaller --onefile --windowed --name PaperPair --collect-all pymupdf --collect-all rapidocr_onnxruntime --collect-binaries onnxruntime app.py
       - name: Verify packaged GUI and lossless PDF export
         run: |
           $p = Start-Process .\dist\PaperPair.exe -ArgumentList '--self-test' -PassThru -WindowStyle Hidden
-          if (!$p.WaitForExit(90000)) { throw "Test timed out" }
+          if (!$p.WaitForExit(180000)) { throw "Test timed out" }
           if (Test-Path test.log) { Get-Content test.log }
           if ($p.ExitCode -ne 0 -or !(Test-Path passed.txt)) { throw "Test failed" }
           Get-Content passed.txt
