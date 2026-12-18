@@ -14,8 +14,8 @@ modes+=['PDF 编辑','转 Word','转 Excel','转 PPT','提取文本']
 tips+=['单文件编辑。选择操作后在页面拖框。请另存并复核，涂黑仅处理当前页面。','提取原生文字段落到 DOCX，复杂版式可能改变。','逐表导出 XLSX，适合有文字层与表格线的文件。','每页作为一张高清图片放入幻灯片，文字不可单独编辑。','按页面阅读顺序输出 TXT，需要原生文字层。']
 modes+=['扫描转 Word','双层 PDF','合同比对','多页合一','提取原图']
 tips+=['离线中英文 OCR，输出可编辑段落。重要数字请核对。','给无文字层的扫描页添加隐形文字层，便于搜索和复制。','依次添加两份合同，导出本地 HTML 文字差异报告，不比较图片。','每张 A4 放置 2 页或 4 页，适合节约打印用纸。','按原始格式导出内嵌图片。扫描件可能由多个图块构成。']
-if sys.stdout is None: sys.stdout=open(os.devnull,'w')
-if sys.stderr is None: sys.stderr=open(os.devnull,'w')
+if sys.stdout is None: sys.stdout=open(os.devnull,'w',encoding='utf-8',errors='replace')
+if sys.stderr is None: sys.stderr=open(os.devnull,'w',encoding='utf-8',errors='replace')
 ocr_engine=None
 def recognize(p):
     global ocr_engine
@@ -389,7 +389,7 @@ class App:
         if self.mode==14:
             self.files.append((path,None))
             return
-        d=pdf.open(str(path))
+        d=pdf.open(stream=path.read_bytes(),filetype=path.suffix.lstrip('.').lower())
         if not d.is_pdf:
             d=pdf.open(stream=d.convert_to_pdf(),filetype='pdf')
         if d.needs_pass:
@@ -749,11 +749,11 @@ def test():
         plain=pdf.open()
         blank=plain.new_page(width=520,height=220)
         blank.insert_image(blank.rect,stream=page.get_pixmap(matrix=pdf.Matrix(2,2)).tobytes('png'))
-        with pdf.open(stream=scan(plain,21,print),filetype='pdf') as q:
+        with pdf.open(stream=scan(plain,21,results.append),filetype='pdf') as q:
             assert '2026' in q[0].get_text()
             assert fingerprints(q)==fingerprints(plain)
             assert q[0].get_pixmap().samples==plain[0].get_pixmap().samples
-        assert zipfile.is_zipfile(io.BytesIO(scan(plain,20,print)))
+        assert zipfile.is_zipfile(io.BytesIO(scan(plain,20,results.append)))
         assert b'2026' in difference(sample,table)
         assert len(pdf.open(stream=nup(src,2),filetype='pdf'))==1
         results.append('OCR, invisible layer, image and rendered pixel verification, comparison, N-up OK')
