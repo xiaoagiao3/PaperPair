@@ -11,7 +11,7 @@ modes=['身份证合页','营业执照','合同合并','拆分 / 提取','无损
 tips=[
 '一份双页或两份单页。单页双面请分别框选。可交换正反面。','每页自动去白边，按横竖方向居中排到 A4。','按左侧文件顺序合并。可上移、下移调整顺序。','用 1-3,5 选择页面，支持 5-1 倒序。也可以逐页拆分。','无损清理重复资源及冗余结构。若无法缩小则保留原始字节。','按页检测白边，保留缓冲区。可在原稿上拖框修正。','为所有页面叠加斜向文字。先在预览中确认位置及透明度。','按顺序选择原件和成品，比较 PDF 内嵌图像的原始数据。','按左侧顺序将图片排入 A4，每张一页。','按所选分辨率导出每页图片，文件名包含页码。','顺时针旋转选定页。范围留空表示全部。','在底部居中添加当前页和总页数。请检查是否覆盖正文。','使用 AES-256 设置打开密码。请自行妥善保存密码。','仅处理能正常打开的文件。需要输入原密码。','生成 SHA-256 清单，便于核对传输前后的文件。']
 modes+=['PDF 编辑','转 Word','转 Excel','转 PPT','提取文本']
-tips+=['单文件编辑。选择操作后在页面拖框。请另存并复核，涂黑仅处理当前页面。','提取原生文字段落到 DOCX，复杂版式可能改变。','逐表导出 XLSX，适合有文字层与表格线的文件。','每页作为一张高清图片放入幻灯片，文字不可单独编辑。','按页面阅读顺序输出 TXT，需要原生文字层。']
+tips+=['单文件编辑。选择操作后在页面拖框。请另存并复核，涂黑仅处理当前页面。','图文与表格模式可编辑，可能重排。整页图像模式保留外观，不能直接改字。','逐表导出 XLSX，适合有文字层与表格线的文件。','每页作为一张高清图片放入幻灯片，文字不可单独编辑。','按页面阅读顺序输出 TXT，需要原生文字层。']
 modes+=['扫描转 Word','双层 PDF','合同比对','多页合一','提取原图']
 tips+=['离线中英文 OCR，输出可编辑段落。重要数字请核对。','给无文字层的扫描页添加隐形文字层，便于搜索和复制。','依次添加两份合同，导出本地 HTML 文字差异报告，不比较图片。','每张 A4 放置 2 页或 4 页，适合节约打印用纸。','按原始格式导出内嵌图片。扫描件可能由多个图块构成。']
 if sys.stdout is None: sys.stdout=open(os.devnull,'w',encoding='utf-8',errors='replace')
@@ -72,7 +72,171 @@ def nup(d,n):
 
 
 modes+=['可编辑 PPT','扫描转 Excel','拼接长图','精简扫描件','关键词定位','去除元数据','批量转 JPG','表格汇总','Word 汇编','版面对比','文档转 PDF']
-tips+=['按文字行重建可编辑文本框。背景、插图和原字体不会保留。','中英文识别结果按行分组，按横向位置排序。请复核合并单元格。','多页纵向拼接为 PNG，适合聊天预览。过长请先拆分。','有损压缩为图片 PDF，将丢失文字层与交互功能。证件请用无损压缩。','导出检索命中所在的页码和文字行。扫描件请先转双层 PDF。','清除 PDF 标准信息字典和文档级 XML，不能用于完整脱敏。','逐页导出 JPEG 图片。','合并多个 XLSX 的可见表格为新工作簿，保留缓存值，不带公式和格式。','合并 DOCX 正文段落和表格，分页分隔，不保留图片和原样式。','依次添加两份 PDF，导出左右对照，右侧红色标记变化区域。','DOCX、XLSX、PPTX 内容提取并重排为 A4 文字稿，无法保留原版式。']
+tips+=['优先保留底图并重建文字框。扫描页及不适合分层的页面将保留为整页图像。','中英文识别结果按行分组，按横向位置排序。请复核合并单元格。','多页纵向拼接为 PNG，适合聊天预览。过长请先拆分。','有损压缩为图片 PDF，将丢失文字层与交互功能。证件请用无损压缩。','导出检索命中所在的页码和文字行。扫描件请先转双层 PDF。','清除 PDF 标准信息字典和文档级 XML，不能用于完整脱敏。','逐页导出 JPEG 图片。','合并多个 XLSX 的可见表格为新工作簿，保留缓存值，不带公式和格式。','合并 DOCX 正文段落和表格，分页分隔，不保留图片和原样式。','依次添加两份 PDF，导出左右对照，右侧红色标记变化区域。','DOCX、XLSX、PPTX 内容提取并重排为 A4 文字稿，无法保留原版式。']
+
+def layered_slides(doc):
+    """Render non-text artwork once. Keep only safe visible text in editable shapes."""
+    from io import BytesIO
+    from pptx import Presentation
+    from pptx.util import Inches,Pt
+    from pptx.dml.color import RGBColor
+    from pptx.enum.text import MSO_AUTO_SIZE, MSO_ANCHOR
+    from pptx.oxml.xmlchemy import OxmlElement
+    from pptx.oxml.ns import qn
+    prs=Presentation()
+    r=doc[0].rect
+    W,H=Inches(10),Inches(min(40,max(2.5,10*r.height/r.width)))
+    prs.slide_width=W
+    prs.slide_height=H
+    for p in doc:
+        slide=prs.slides.add_slide(prs.slide_layouts[6])
+        r=p.rect
+        scale=min(W/r.width,H/r.height)
+        w,h=int(r.width*scale),int(r.height*scale)
+        left,top=(W-w)//2,(H-h)//2
+        z=min(4,2600/max(r.width,r.height))
+        def picture(page):
+            return page.get_pixmap(matrix=pdf.Matrix(z,z),alpha=False).tobytes('png')
+        spans=[]
+        background=None
+        try:
+            for block in p.get_text('dict',flags=0)['blocks']:
+                for line in block.get('lines',[]):
+                    if abs(line['dir'][0]-1)>.001 or abs(line['dir'][1])>.001: raise ValueError()
+                    for s in line['spans']:
+                        if not s['text'].strip(): continue
+                        rect=pdf.Rect(s['bbox'])
+                        if (s.get('alpha',255)!=255 or '\ufffd' in s['text'] or rect.is_empty
+                            or s['size']<3 or not r.contains(rect) or re.search(r'[\x00-\x1f]',s['text'])): raise ValueError()
+                        spans.append(s)
+            if not spans or len(spans)>1600: raise ValueError()
+            if any(t['type'] not in (0,1) or t.get('opacity',1)<.99 for t in p.get_texttrace()): raise ValueError()
+            with pdf.open() as tmp:
+                tmp.insert_pdf(doc,from_page=p.number,to_page=p.number,annots=False,widgets=False)
+                q=tmp[0]
+                if p.first_annot or p.first_widget: raise ValueError()
+                q.add_redact_annot(q.rect,fill=False,cross_out=False)
+                q.apply_redactions(images=0,graphics=0,text=0)
+                if q.get_text().strip() or fingerprints(tmp)!=fingerprints(doc,[p.number]): raise ValueError()
+                background=picture(q)
+        except Exception:
+            spans=[]
+            background=picture(p)
+        bg=slide.shapes.add_picture(BytesIO(background),left,top,w,h)
+        bg.name='图形底图' if spans else '整页保留'
+        for s in spans:
+            x,y,right,bottom=s['bbox']
+            size=min(300,max(1,s['size']*scale/12700))
+            shape=slide.shapes.add_textbox(left+int(x*scale),top+int(y*scale),
+                    max(1,int(min(r.width-x,right-x+1)*scale)),max(1,int((bottom-y)*scale)))
+            tf=shape.text_frame
+            tf.margin_top=tf.margin_bottom=tf.margin_left=tf.margin_right=0
+            tf.auto_size=MSO_AUTO_SIZE.NONE
+            tf.word_wrap=False
+            tf.vertical_anchor=MSO_ANCHOR.MIDDLE
+            par=tf.paragraphs[0]
+            par.space_after=par.space_before=Pt(0)
+            run=par.add_run()
+            run.text=s['text']
+            font=s['font'].split('+')[-1]
+            east='SimSun' if re.search('宋|simsun|song|ming',font,re.I) else 'Microsoft YaHei'
+            latin='Times New Roman' if 'Times' in font else 'Arial'
+            run.font.name=east if re.search('[\u3400-\u9fff]',s['text']) else latin
+            run.font.size=Pt(size)
+            run.font.bold=bool(s['flags']&16)
+            run.font.italic=bool(s['flags']&2)
+            run.font.color.rgb=RGBColor.from_string('%06X'%(s['color']&0xffffff))
+            ea=OxmlElement('a:ea')
+            ea.set('typeface',east)
+            run._r.get_or_add_rPr().append(ea)
+    stream=BytesIO()
+    prs.save(stream)
+    return stream.getvalue()
+
+def word_layout(doc,facsimile):
+    from docx import Document
+    from docx.shared import Pt,RGBColor
+    from docx.enum.section import WD_SECTION
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml.ns import qn
+    from io import BytesIO
+    obj=Document()
+    def image(p,rect,width,height,para):
+        z=min(3,3000/max(rect.width,rect.height))
+        data=p.get_pixmap(matrix=pdf.Matrix(z,z),clip=rect).tobytes('png')
+        factor=min(width/rect.width,height/rect.height)
+        para.alignment=WD_ALIGN_PARAGRAPH.CENTER
+        para.paragraph_format.space_before=para.paragraph_format.space_after=Pt(0)
+        para.add_run().add_picture(BytesIO(data),width=Pt(rect.width*factor),height=Pt(rect.height*factor))
+    for i,p in enumerate(doc):
+        sec=obj.add_section(WD_SECTION.NEW_PAGE) if i else obj.sections[0]
+        r=p.rect
+        scale=min(1,1500/max(r.width,r.height))
+        W,H=max(144,r.width*scale),max(144,r.height*scale)
+        sec.page_width,sec.page_height=Pt(W),Pt(H)
+        margin=0 if facsimile else min(32,W*.06,H*.06)
+        sec.top_margin=sec.bottom_margin=sec.left_margin=sec.right_margin=Pt(margin)
+        sec.header_distance=sec.footer_distance=Pt(0)
+        inner=W-margin*2
+        if facsimile or not p.get_text().strip():
+            para=obj.add_paragraph()
+            para.paragraph_format.line_spacing=1.0
+            para.add_run().font.size=Pt(1)
+            image(p,r,inner,H-2*margin-20,para)
+            continue
+        tables=p.find_tables().tables
+        items=[(pdf.Rect(t.bbox),'table',t) for t in tables]
+        def inside(rect):
+            return any((rect.tl+rect.br)*.5 in pdf.Rect(t.bbox) for t in tables)
+        for b in p.get_text('dict',flags=0)['blocks']:
+            for line in b.get('lines',[]):
+                box=pdf.Rect(line['bbox'])
+                if not inside(box): items.append((box,'text',line))
+        for im in p.get_image_info():
+            box=pdf.Rect(im['bbox'])&r
+            if not box.is_empty and box.get_area()<.7*r.get_area() and not inside(box):
+                items.append((box,'img',None))
+        # A central gutter separates parallel columns. Full-width headings split bands.
+        mid=r.width/2
+        left=[v for v in items if v[0].x1<=mid]
+        right=[v for v in items if v[0].x0>=mid]
+        def key(v): return (round(v[0].y0,1),v[0].x0)
+        if len(left)>=2 and len(right)>=2:
+            wide=sorted([v for v in items if v[0].x0<mid<v[0].x1],key=key)
+            items=[]
+            low=-math.inf
+            for barrier in wide+[None]:
+                high=barrier[0].y0 if barrier else math.inf
+                for col in [left,right]: items.extend(sorted([v for v in col if low<=v[0].y0<high],key=key))
+                if barrier: items.append(barrier)
+                low=high
+        else: items.sort(key=key)
+        for box,kind,item in items:
+            if kind=='table':
+                rows=item.extract()
+                if not rows: continue
+                t=obj.add_table(rows=len(rows),cols=max(len(row) for row in rows))
+                t.style='Table Grid'
+                for n,row in enumerate(rows):
+                    for j,val in enumerate(row):
+                        t.cell(n,j).text=val or ''
+            elif kind=='img':
+                image(p,box,min(inner,box.width*scale),H-2*margin-22,obj.add_paragraph())
+            else:
+                para=obj.add_paragraph()
+                para.paragraph_format.space_after=Pt(1)
+                for s in item['spans']:
+                    run=para.add_run(re.sub(r'[\x00-\x08\x0b-\x1f]','',s['text']))
+                    run.font.size=Pt(max(4,min(100,s['size']*scale)))
+                    run.font.bold=bool(s['flags']&16)
+                    run.font.italic=bool(s['flags']&2)
+                    run.font.name='Times New Roman' if 'Times' in s['font'] else 'Arial'
+                    run._element.get_or_add_rPr().rFonts.set(qn('w:eastAsia'),'Microsoft YaHei')
+                    run.font.color.rgb=RGBColor.from_string('%06X'%(s['color']&0xffffff))
+    stream=BytesIO()
+    obj.save(stream)
+    return stream.getvalue()
+
 def transform(d,k,arg=''):
     from io import BytesIO
     from PIL import Image
@@ -546,6 +710,8 @@ class App:
         if k==6:
             field('文字','仅供本次业务办理使用',width=26)
             field('不透明度','20%',['10%','15%','20%','25%','35%','50%'],6)
+        if k==16: field('版式','图文与表格',['图文与表格','整页图像','仅文字段落'],16)
+        if k==25: field('版式','分层保留背景',['分层保留背景','仅文字框'],16)
         if k==29: field('关键词','',width=28)
         if k==28: field('分辨率','150',['100','150','200'],7)
         if k in (9,31): field('分辨率','300',['150','200','300','400','600'],7)
@@ -808,6 +974,17 @@ class App:
         for stem,seq in jobs:
             d,i,_=seq[0]
             name=stem+'_'+modes[k].replace(' / ','')
+            if k==16 and self.val('版式')!='仅文字段落':
+                data=word_layout(d,self.val('版式')=='整页图像')
+                logs.append(savefile(folder/(name+'.docx'),data).name)
+                continue
+            if k==25 and self.val('版式')=='分层保留背景':
+                data=layered_slides(d)
+                from pptx import Presentation
+                from io import BytesIO
+                count=sum(s.shapes[0].name=='整页保留' for s in Presentation(BytesIO(data)).slides)
+                logs.append(savefile(folder/(name+'.pptx'),data).name+f'  整页保留 {count} 页')
+                continue
             if 25<=k<=30:
                 ext,data=transform(d,k,self.val('分辨率') if k==28 else self.val('关键词') if k==29 else '')
                 logs.append(savefile(folder/(name+ext),data).name)
@@ -935,6 +1112,34 @@ def test():
             output=office(table,kind)
             assert zipfile.is_zipfile(io.BytesIO(output)) if kind!=19 else b'ABC' in output
         results.append('DOCX, XLSX, PPTX, TXT OK')
+        from pptx import Presentation
+        from docx import Document
+        layout=pdf.open()
+        p=layout.new_page(width=600,height=440)
+        p.draw_rect((0,0,600,65),color=None,fill=(0,.2,.5))
+        p.insert_text((20,40),'Layout',fontsize=20,color=(1,1,1),fontname='hebo')
+        for xx,col in [(30,'Left'),(350,'Right')]:
+            for row in range(3): p.insert_text((xx,100+row*25),col+str(row))
+        p.insert_image((24,190,164,280),pixmap=pic)
+        q=layout.new_page(width=300,height=400)
+        q.insert_image(q.rect,pixmap=pic)
+        deck=Presentation(io.BytesIO(layered_slides(layout)))
+        assert len(deck.slides)==2 and len(deck.slides[1].shapes)==1
+        shapes=deck.slides[0].shapes
+        assert len(shapes)==8 and shapes[1].text=='Layout', [s.name for s in shapes]
+        assert shapes[1].text_frame.paragraphs[0].runs[0].font.bold
+        from PIL import Image
+        bg=Image.open(io.BytesIO(shapes[0].image.blob))
+        assert bg.getpixel((100,100))[2]>90 and bg.getpixel((100,100))[0]<15
+        assert 130<bg.getpixel((200,880))[0]<190
+        book=Document(io.BytesIO(word_layout(layout,False)))
+        labels=[p.text for p in book.paragraphs]
+        assert labels.index('Left2')<labels.index('Right0'),labels
+        assert len(book.inline_shapes)==2
+        assert len(Document(io.BytesIO(word_layout(table,False))).tables)==1
+        fixed=Document(io.BytesIO(word_layout(layout,True)))
+        assert len(fixed.inline_shapes)==2 and len(fixed.sections)==2
+        results.append('Layered PPT, background pixels, scan fallback, DOCX columns, tables and image sections OK')
         editpage(table,0,'替换文字',pdf.Rect(55,55,135,110),'测试',12,(0,0,0))
         assert '测试' in table[0].get_text()
         editpage(table,0,'涂黑',pdf.Rect(50,50,140,120),'',12,(0,0,0))
